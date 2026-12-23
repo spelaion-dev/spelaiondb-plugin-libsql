@@ -343,6 +343,74 @@ async fn the_explorer_reads_sqlites_catalog() {
     exec(conn, &format!("drop table {parent}")).await;
 }
 
+/// Every table of a schema in one table's catalog queries (SpelaionDB's SDB-220) is each table
+/// exactly as `describe_table` describes it: composite and
+/// self-referencing keys, a key written without its columns, unique, check and index names,
+/// defaults, a table with no keys and names that need quoting. Views are not tables.
+#[tokio::test]
+async fn describe_tables_is_describe_table_for_every_table() {
+    let Some(conn) = connect().await else { return };
+    let conn = conn.as_ref();
+    let (customer, lines, lonely, view) = (
+        name("batched_customer"),
+        name("batched 'lines\""),
+        name("batched_lonely"),
+        name("batched_view"),
+    );
+    let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let drops = [
+        format!("drop view if exists {view}"),
+        format!("drop table if exists {}", quoted(&lines)),
+        format!("drop table if exists {lonely}"),
+        format!("drop table if exists {customer}"),
+    ];
+    for sql in &drops {
+        exec(conn, sql).await;
+    }
+    for sql in [
+        format!(
+            "create table {customer} (id integer primary key, email text not null default 'x' \
+             unique, referrer integer references {customer}, age int check (age >= 0))"
+        ),
+        format!("create index {customer}_age on {customer} (age desc, email)"),
+        format!(
+            "create table {} (order_id int, n int, \"the 'customer\" int, total decimal(12,2), \
+             primary key (order_id, n), unique (\"the 'customer\", n), \
+             foreign key (\"the 'customer\") references {customer} (id), \
+             constraint positive check (total >= 0))",
+            quoted(&lines)
+        ),
+        format!("create table {lonely} (note text)"),
+        format!("create view {view} as select id from {customer}"),
+    ] {
+        exec(conn, &sql).await;
+    }
+    let all = conn.describe_tables("main").await.unwrap();
+    let all = all.expect("every table at once");
+    assert!(all.iter().all(|t| t.object.name != view));
+    let table = |n: &str| all.iter().find(|t| t.object.name == n).expect("listed");
+    for name in [&customer, &lines, &lonely] {
+        let one = conn.describe_table("main", name).await.unwrap();
+        assert_eq!(*table(name), one);
+    }
+    let (customer, lines, lonely) = (table(&customer), table(&lines), table(&lonely));
+    assert_eq!(lines.primary_key, ["order_id", "n"]);
+    assert_eq!(lines.foreign_keys[0].columns, ["the 'customer"]);
+    assert_eq!(lines.foreign_keys[0].referenced_table, customer.object.name);
+    // Written without its columns: they are the primary key's.
+    assert_eq!(customer.foreign_keys[0].referenced_columns, ["id"]);
+    assert!(
+        lines
+            .constraints
+            .iter()
+            .any(|c| c.name.as_deref() == Some("positive"))
+    );
+    assert!(lonely.primary_key.is_empty() && lonely.constraints.is_empty());
+    for sql in &drops {
+        exec(conn, sql).await;
+    }
+}
+
 fn keys() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testing/keys")
 }
