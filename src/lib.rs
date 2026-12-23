@@ -92,6 +92,7 @@ impl Driver for LibsqlDriver {
                 schemas: true,
                 insert_rows: false,
                 bound_params: true,
+                insert_bytes: false,
             },
         }))
     }
@@ -135,6 +136,7 @@ enum Command {
     Definition(Box<SchemaObject>, Reply<String>),
     RelationDefinition(String, String, Reply<String>),
     Describe(String, String, Reply<TableInfo>),
+    DescribeAll(String, Reply<Vec<TableInfo>>),
     Referencing(String, String, Reply<Vec<ReferencingKey>>),
     Columns(String, Reply<Vec<SchemaColumn>>),
     TransactionState(Reply<TransactionState>),
@@ -205,6 +207,9 @@ async fn actor(
             }
             Command::Describe(schema, name, reply) => {
                 let _ = reply.send(describe_table(&mut stream, &schema, &name).await);
+            }
+            Command::DescribeAll(schema, reply) => {
+                let _ = reply.send(describe_tables(&mut stream, &schema).await);
             }
             Command::Referencing(schema, name, reply) => {
                 let result = async {
@@ -325,11 +330,8 @@ async fn list_objects(stream: &mut Stream, schema: &str) -> Result<Vec<ObjectInf
 
 /// A table as the explorer shows it, from the same catalog queries as SQLite's driver.
 async fn describe_table(stream: &mut Stream, schema: &str, name: &str) -> Result<TableInfo> {
-    let object = list_objects(stream, schema)
-        .await?
-        .into_iter()
-        .find(|o| o.name == name)
-        .ok_or_else(|| DriverError::Other(format!("{schema}.{name} does not exist")))?;
+    let object = query(stream, &catalog::described_object_sql(schema, name)).await?;
+    let (object, checks) = catalog::described_object(schema, name, &object)?;
     let columns = query(stream, &catalog::columns_sql(schema, name)).await?;
     let indexes = query(stream, &catalog::indexes_sql(schema, name)).await?;
     let foreign_keys = query(stream, &catalog::foreign_keys_sql(schema, name)).await?;
@@ -341,7 +343,24 @@ async fn describe_table(stream: &mut Stream, schema: &str, name: &str) -> Result
         table.foreign_keys[i].referenced_columns =
             catalog::names(&query(stream, &catalog::primary_key_sql(schema, &referenced)).await?);
     }
+    table.constraints.extend(checks);
     Ok(table)
+}
+
+/// Every table of `schema`, as [`describe_table`] describes each, in five catalog queries
+/// (SpelaionDB's SDB-220).
+async fn describe_tables(stream: &mut Stream, schema: &str) -> Result<Vec<TableInfo>> {
+    let [objects, columns, indexes, uniques, foreign_keys] = catalog::tables_sql(schema);
+    catalog::tables(
+        schema,
+        &[
+            query(stream, &objects).await?,
+            query(stream, &columns).await?,
+            query(stream, &indexes).await?,
+            query(stream, &uniques).await?,
+            query(stream, &foreign_keys).await?,
+        ],
+    )
 }
 
 struct LibsqlConnection {
@@ -444,6 +463,13 @@ impl Connection for LibsqlConnection {
         let (schema, name) = (schema.to_string(), name.to_string());
         self.ask(|reply| Command::Describe(schema, name, reply))
             .await
+    }
+
+    async fn describe_tables(&self, schema: &str) -> Result<Option<Vec<TableInfo>>> {
+        let schema = schema.to_string();
+        self.ask(|reply| Command::DescribeAll(schema, reply))
+            .await
+            .map(Some)
     }
 
     async fn list_referencing_keys(&self, schema: &str, name: &str) -> Result<Vec<ReferencingKey>> {

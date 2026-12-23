@@ -22,6 +22,7 @@ says only what is different in this repository.
   - `lib.rs`: each connection's requests go one at a time through an actor (a tokio task).
     Results are typed by `spelaion-sqlite-schema`'s `ResultBuilder` and the explorer is read
     with its `catalog`, exactly as SpelaionDB's SQLite driver does: never a copy of either here.
+    `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in its five queries.
     No cancel (closing a request would not stop the statement on the server, and would leave
     the stream in doubt), no `insert_rows`.
 - `src/bin/spelaiondb-plugin-libsql.rs`: the program. It hands the driver to
